@@ -263,3 +263,35 @@ def test_missing_file_hint_names_received_files_and_mistakes(fix_syspath):
     assert "report" in message
     assert ".xlsx.xlsx" in message
     assert test_method.__score__ == 0
+
+
+@pytest.mark.parametrize(
+    "present",
+    [
+        pytest.param((), id="missing"),
+        pytest.param(("foo_a.py", "foo_b.py"), id="too many"),
+        pytest.param(("foo_.py",), id="no login"),
+    ],
+)
+def test_presence_failure_carries_the_assignment_hint(fix_syspath, present):
+    """The option's hint follows the reason the file was not accepted."""
+
+    for file_name in present:
+        (fix_syspath / file_name).write_text("")
+
+    built_class = build(
+        Options(
+            required_files=("foo_*.py",),
+            weight=1,
+            hint="Name your file foo_<login>.py.",
+        )
+    )
+    built_instance = built_class(methodName="test_submitted_files_0")
+    test_method = built_instance.test_submitted_files_0
+
+    with pytest.raises(AssertionError) as exc_info:
+        test_method()
+
+    message = " ".join(str(exc_info.value).split())
+    assert message.endswith("Name your file foo_<login>.py.")
+    assert test_method.__score__ == 0
