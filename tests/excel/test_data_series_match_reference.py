@@ -2,6 +2,7 @@ import unittest
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
 from openpyxl.worksheet.formula import ArrayFormula
 
 from generic_grader.excel._workbook import formulas_lack_cached_values
@@ -1407,3 +1408,170 @@ def test_failing_cells_are_named_in_search_mode(fix_syspath, ratio):
     )
 
     assert "1 of 11 cells doesn't match: D6." in message
+
+
+# ---------------------------------------------------------------------------
+# Inserted rows and columns.  One or two values are never searched for, so
+# they are read at a shifted address only when the longer ranges around them
+# show the shift.
+# ---------------------------------------------------------------------------
+
+SUMMARY_SHEET = {
+    "A1": "Tank level log",
+    "A3": "Reading",
+    "B3": "Level",
+    **column("A", 4, range(1, 12)),
+    **column("B", 4, READINGS),
+    "D3": "Summary",
+    "D5": "Highest",
+    "E5": 938,
+    "D6": "Ends",
+    "E6": 417,
+    "F6": 726,
+}
+ONE_CELL = ("E5", "E5")
+TWO_CELLS = ("E6", "F6")
+
+
+def insert(cells, rows=0, columns=0, before_row=1, before_column=1):
+    """Return *cells* as they sit after blank rows or columns are inserted."""
+
+    moved = {}
+    for cell, value in cells.items():
+        row, col = coordinate_to_tuple(cell)
+        row += rows if row >= before_row else 0
+        col += columns if col >= before_column else 0
+        moved[f"{get_column_letter(col)}{row}"] = value
+    return moved
+
+
+def summary_check(submitted, entries, **options):
+    """Return a check of *entries* with *submitted* graded against the summary."""
+
+    write_workbook("reference.xlsx", cells=SUMMARY_SHEET)
+    write_workbook("submission.xlsx", cells=submitted)
+    return series_test_method(entries=entries, **options)
+
+
+@pytest.mark.parametrize("entries", [ONE_CELL, TWO_CELLS])
+@pytest.mark.parametrize(
+    "insertion",
+    [
+        pytest.param({"rows": 1}, id="row at the top"),
+        pytest.param({"rows": 1, "before_row": 3}, id="row above the data"),
+        pytest.param({"rows": 2}, id="two rows"),
+        pytest.param({"columns": 1}, id="column before the data"),
+    ],
+)
+def test_inserted_line_does_not_fail_a_short_check(fix_syspath, entries, insertion):
+    test_method = summary_check(insert(SUMMARY_SHEET, **insertion), entries)
+    test_method()
+    assert test_method.__score__ == test_method.__weight__
+
+
+def test_inserted_row_with_formulas_required(fix_syspath):
+    """The shifted cell has to hold a formula, as the original one did."""
+
+    moved = insert(SUMMARY_SHEET, rows=1)
+    test_method = summary_check(moved, ONE_CELL, series_require_formulas=True)
+    message = failure_message(test_method)
+    assert "Cell `E6` on sheet `Sheet1` must contain a formula." in message
+    assert "1 inserted row" in message
+
+    del moved["E6"]
+    write_workbook_with_cached_formulas(
+        "submission.xlsx", cells=moved, cached={"E6": ("=MAX(B5:B15)", 938)}
+    )
+    test_method()
+    assert test_method.__score__ == test_method.__weight__
+
+
+@pytest.mark.parametrize(
+    "insertion, cell", [({"rows": 1}, "E6"), ({"columns": 1}, "F5")]
+)
+def test_wrong_value_at_the_shifted_address_fails(fix_syspath, insertion, cell):
+    submitted = insert(SUMMARY_SHEET, **insertion) | {cell: 1}
+    message = failure_message(summary_check(submitted, ONE_CELL))
+    assert f"1 of 1 cell doesn't match: {cell}." in message
+    assert "1 inserted" in message
+    assert "938" not in message
+
+
+@pytest.mark.parametrize("insertion", [{}, {"rows": 1}, {"columns": 1}])
+@pytest.mark.parametrize("offset", [(0, 1), (1, 0), (2, 0), (0, 3)])
+def test_value_in_a_scratch_cell_fails(fix_syspath, insertion, offset):
+    """The right number beside the answer cell earns nothing."""
+
+    submitted = {k: v for k, v in SUMMARY_SHEET.items() if k not in ("E6", "F6")}
+    del submitted["E5"]
+    row, col = 5 + offset[0], 5 + offset[1]
+    submitted[f"{get_column_letter(col)}{row}"] = 938
+    failure_message(summary_check(insert(submitted, **insertion), ONE_CELL))
+
+
+@pytest.mark.parametrize("insertion", [{}, {"rows": 1}, {"columns": 1}])
+def test_swapped_answer_columns_fail(fix_syspath, insertion):
+    submitted = SUMMARY_SHEET | {"E6": 726, "F6": 417}
+    failure_message(summary_check(insert(submitted, **insertion), TWO_CELLS))
+
+
+def test_swapped_data_columns_are_not_an_insertion(fix_syspath):
+    """Two columns trading places move one of them right, as an insertion does."""
+
+    swapped = {}
+    for cell, value in SUMMARY_SHEET.items():
+        letter, rest = cell[0], cell[1:]
+        if int(rest) >= 3:
+            letter = {"A": "B", "B": "A"}.get(letter, letter)
+        swapped[letter + rest] = value
+    swapped["F5"] = swapped.pop("E5")
+    failure_message(summary_check(swapped, ONE_CELL))
+
+
+def test_columns_that_disagree_are_not_an_insertion(fix_syspath):
+    """Cells pushed down in one column leave the rest of the sheet in place."""
+
+    submitted = {k: v for k, v in SUMMARY_SHEET.items() if k[0] != "B"}
+    submitted |= insert(
+        {k: v for k, v in SUMMARY_SHEET.items() if k[0] == "B"}, rows=1
+    )
+    submitted["E6"] = submitted.pop("E5")
+    failure_message(summary_check(submitted, ONE_CELL))
+
+
+@pytest.mark.parametrize("answer", [938, "Rising"])
+def test_row_inserted_below_the_target_does_not_move_it(fix_syspath, answer):
+    """A row inserted under the answer is no reason to look below the answer.
+
+    The answer itself is not evidence of where the answer belongs.
+    """
+
+    reference = {"B1": answer, **column("A", 5, READINGS)}
+    submitted = insert(reference, rows=1, before_row=4)
+    submitted["B2"] = submitted.pop("B1")
+    write_workbook("reference.xlsx", cells=reference)
+    write_workbook("submission.xlsx", cells=submitted)
+    failure_message(series_test_method(entries=("B1", "B1")))
+
+
+def test_inserted_row_respects_disabled_relocation(fix_syspath):
+    submitted = insert(SUMMARY_SHEET, rows=1)
+    test_method = summary_check(submitted, ONE_CELL, series_allow_relocation=False)
+    message = failure_message(test_method)
+    assert "1 of 1 cell doesn't match: E5." in message
+    assert "If you inserted a row or column" in message
+
+
+def test_unknown_shift_suggests_checking_for_an_insertion(fix_syspath):
+    """With no longer range to go by, the message says what to look for."""
+
+    write_workbook("reference.xlsx", cells={"A2": "Highest", "B2": 938})
+    write_workbook("submission.xlsx", cells={"A3": "Highest", "B3": 938})
+    message = failure_message(series_test_method(entries=("B2", "B2")))
+    assert "If you inserted a row or column" in message
+
+
+def test_wrong_value_on_an_unmoved_sheet_does_not_mention_insertions(fix_syspath):
+    message = failure_message(summary_check(SUMMARY_SHEET | {"E5": 1}, ONE_CELL))
+    assert "1 of 1 cell doesn't match: E5." in message
+    assert "inserted" not in message

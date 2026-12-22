@@ -117,8 +117,10 @@ class Options:
     series_canonicalize_units: bool = False
     # When a same-location series check fails, search the sheet for the
     # intact series (same orientation, at least 3 values) and award credit
-    # if it is found and satisfies the same formula requirement.  Set False
-    # to require the exact template location.
+    # if it is found and satisfies the same formula requirement.  A series of
+    # one or two values is not searched for; it is read at a shifted address
+    # only when longer ranges on the sheet show that rows or columns were
+    # inserted ahead of it.  Set False to require the exact template location.
     series_allow_relocation: bool = True
     chart_ratio: float = 0.9
     chart_fields: tuple = ("title", "x_axis_label", "y_axis_label")

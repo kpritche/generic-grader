@@ -4,6 +4,11 @@ import unittest
 
 from parameterized import parameterized
 
+from generic_grader.excel._insertion import (
+    describe_insertion,
+    find_insertion,
+    shift_series,
+)
 from generic_grader.excel._series import (
     _series_ratio,
     describe_mismatches,
@@ -173,28 +178,26 @@ def build(the_options):
                         )
                     )
 
-                sub_series = extract_series_from_range(sub_sheet, start_cell, end_cell)
-                ratio = _series_ratio(
-                    sub_series["values"],
-                    series["values"],
-                    o.relative_tolerance,
-                    o.absolute_tolerance,
-                    canonicalize_units,
-                )
-
                 sub_sheet_formulas = None
-                aligned_formula_gaps = []
                 if require_formulas:
                     sub_sheet_formulas = load_sheet(sub_file, sheet, data_only=False)
-                    aligned_formula_gaps = [
-                        (row, col)
-                        for row, col in iter_series_coordinates(series)
-                        if not is_formula_value(
-                            sub_sheet_formulas.cell(row, col).value
-                        )
-                    ]
 
-                aligned_ok = ratio >= o.ratio and not aligned_formula_gaps
+                def grade_window(window):
+                    """Return a window's match ratio and if it meets the check."""
+                    sub_series = extract_series_from_range(
+                        sub_sheet, window["start_cell"], window["end_cell"]
+                    )
+                    ratio = _series_ratio(
+                        sub_series["values"],
+                        series["values"],
+                        o.relative_tolerance,
+                        o.absolute_tolerance,
+                        canonicalize_units,
+                    )
+                    ok = ratio >= o.ratio and (
+                        not require_formulas or window_has_all_formulas(window)
+                    )
+                    return ratio, ok
 
                 def window_is_aligned(window):
                     return (window["start_cell"], window["end_cell"]) == (
@@ -207,6 +210,43 @@ def build(the_options):
                         is_formula_value(sub_sheet_formulas.cell(row, col).value)
                         for row, col in iter_series_coordinates(window)
                     )
+
+                expected = series  # The window this check reads.
+                ratio, aligned_ok = grade_window(expected)
+
+                # A short series is too easily matched by coincidence to be
+                # searched for.  If the rest of the sheet shows that rows or
+                # columns were inserted ahead of it, read it at the address
+                # they moved it to, and hold that one address to the same
+                # requirements.
+                #
+                # A check that must stay at its own cells gets the advice only.
+                insertion_note = ""
+                if not aligned_ok and (
+                    len(series["values"]) < MIN_RELOCATION_LENGTH
+                    or not o.series_allow_relocation
+                ):
+                    offset = find_insertion(
+                        ref_sheet, sub_sheet, list(iter_series_coordinates(series))
+                    )
+                    if offset == (0, 0):
+                        pass
+                    elif offset is None or not o.series_allow_relocation:
+                        insertion_note = (
+                            "  If you inserted a row or column above or to the"
+                            " left of these cells, your answers are no longer in"
+                            " the cells this check reads.  Check for one, and"
+                            " delete it."
+                        )
+                    else:
+                        expected = shift_series(series, offset)
+                        ratio, aligned_ok = grade_window(expected)
+                        insertion_note = (
+                            f"  Your sheet has {describe_insertion(offset)}, so"
+                            f" this check read `{expected['start_cell']}:"
+                            f"{expected['end_cell']}` instead of"
+                            f" `{start_cell}:{end_cell}`."
+                        )
 
                 # Aligned-first, relocation-fallback: when the expected window
                 # fails, look for the intact series elsewhere on the sheet
@@ -241,9 +281,9 @@ def build(the_options):
 
                 if not aligned_ok and relocated_window is None:
                     if ratio < o.ratio:
-                        fail_if_uncached(series)
+                        fail_if_uncached(expected)
 
-                    diagnostic = ""
+                    diagnostic = insertion_note
                     if allow_relocation and ratio < o.ratio:
                         if relocation_windows:
                             found = relocation_windows[0]
@@ -284,14 +324,14 @@ def build(the_options):
                                 f"Data series in `{start_cell}:{end_cell}` on sheet `{sheet}`"
                                 " did not meet the expected match ratio"
                                 f" ({ratio:.2f} < {o.ratio:.2f})."
-                                + (ratio < o.ratio and name_mismatches(series) or "")
+                                + (ratio < o.ratio and name_mismatches(expected) or "")
                                 + diagnostic
                                 + (o.hint and f"  {o.hint}" or "")
                             )
                         ),
                     )
 
-                    for row, col in iter_series_coordinates(series):
+                    for row, col in iter_series_coordinates(expected):
                         with self.subTest(row=row, column=col):
                             cell = sub_sheet_formulas.cell(row, col)
                             is_formula = is_formula_value(cell.value)
@@ -302,6 +342,7 @@ def build(the_options):
                                     + self.wrapper.fill(
                                         f"Cell `{cell.coordinate}` on sheet `{sheet}`"
                                         " must contain a formula."
+                                        + (expected is not series and insertion_note or "")
                                         + (o.hint and f"  {o.hint}" or "")
                                     )
                                 ),
