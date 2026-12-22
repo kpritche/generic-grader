@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 from openpyxl.utils.exceptions import InvalidFileException
 from rapidfuzz.distance.Levenshtein import normalized_similarity
 
@@ -180,18 +180,21 @@ def load_sheet(path: str, sheet: str | None, data_only: bool):
     return workbook[resolved]
 
 
+SAVE_IN_EXCEL = (
+    "  Open the workbook in the desktop version of Excel, save it there,"
+    " and upload the copy Excel saved."
+)
+
 UNCACHED_VALUES_HINT = (
     "Your workbook has formulas in the cells this check reads, but it"
     " does not carry the results those formulas produce, so every one of"
     " those cells reads as empty.  A workbook saved by Google Sheets,"
-    " Numbers, or an online editor is stored this way.  Open the workbook"
-    " in the desktop version of Excel, save it there, and upload the copy"
-    " Excel saved."
+    " Numbers, or an online editor is stored this way." + SAVE_IN_EXCEL
 )
 
 
-def formulas_lack_cached_values(path: str, sheet: str | None, coordinates=None) -> bool:
-    """Report whether formulas are present but their results are not.
+def formula_results(path: str, sheet: str | None) -> dict[tuple[int, int], bool]:
+    """Map each formula cell on a sheet to whether its result is saved.
 
     Data checks read cached formula results, which is what
     ``data_only=True`` returns.  Excel writes those results into the file
@@ -199,32 +202,65 @@ def formulas_lack_cached_values(path: str, sheet: str | None, coordinates=None) 
     empty and the check blames the values, or the formulas, when the real
     problem is the program that saved the file.
 
+    This reads the sheet XML because openpyxl returns None both for a
+    formula with no saved result and for one whose saved result is an
+    empty string.  Excel marks the second kind as a string cell.
+    """
+
+    title = load_sheet(path, sheet, data_only=True).title
+
+    with zipfile.ZipFile(path) as archive:
+        workbook_path = "xl/workbook.xml"
+        workbook_root = ET.fromstring(archive.read(workbook_path))
+        relationships = _read_relationships(archive, workbook_path)
+        sheet_paths = [
+            relationships.get(node.get(f"{{{NS['r']}}}id"))
+            for node in workbook_root.findall("s:sheets/s:sheet", NS)
+            if node.get("name") == title
+        ]
+        if not sheet_paths or sheet_paths[0] not in archive.namelist():
+            return {}
+        sheet_root = ET.fromstring(archive.read(sheet_paths[0]))
+
+    saved, formulas, arrays = {}, set(), []
+    for cell in sheet_root.iterfind("s:sheetData/s:row/s:c", NS):
+        if not cell.get("r"):
+            continue
+        coordinate = coordinate_to_tuple(cell.get("r"))
+        value = cell.find("s:v", NS)
+        saved[coordinate] = value is not None and (
+            bool(value.text) or cell.get("t") == "str"
+        )
+        formula = cell.find("s:f", NS)
+        if formula is not None:
+            formulas.add(coordinate)
+            if formula.get("t") == "array" and formula.get("ref"):
+                arrays.append(range_boundaries(formula.get("ref")))
+
+    # An array formula is stored in its first cell and fills the rest.
+    for min_col, min_row, max_col, max_row in arrays:
+        formulas.update(
+            (row, col)
+            for row in range(min_row, max_row + 1)
+            for col in range(min_col, max_col + 1)
+        )
+
+    return {cell: saved.get(cell, False) for cell in formulas}
+
+
+def formulas_lack_cached_values(path: str, sheet: str | None, coordinates=None) -> bool:
+    """Report whether formulas are present but their results are not.
+
     Returns True only when the range holds at least one formula and no
     formula in it has a cached result, so a workbook that is merely
     wrong does not get this diagnosis.  *coordinates* is a sequence of
     (row, column) pairs; the whole sheet is scanned when it is omitted.
     """
 
-    formula_sheet = load_sheet(path, sheet, data_only=False)
-    value_sheet = load_sheet(path, sheet, data_only=True)
-
-    if coordinates is None:
-        coordinates = [
-            (cell.row, cell.column)
-            for row in formula_sheet.iter_rows()
-            for cell in row
-        ]
-
-    found_formula = False
-    for row, column in coordinates:
-        if not is_formula_value(formula_sheet.cell(row, column).value):
-            continue
-        found_formula = True
-        cached = value_sheet.cell(row, column).value
-        if cached is not None and str(cached).strip() != "":
-            return False
-
-    return found_formula
+    results = formula_results(path, sheet)
+    if coordinates is not None:
+        results = {cell: results[cell] for cell in coordinates if cell in results}
+    return bool(results) and not any(results.values())
 
 
 def range_shape(start_cell: str, end_cell: str) -> tuple[int, int]:

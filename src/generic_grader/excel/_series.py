@@ -82,6 +82,70 @@ def _coord(row: int, col: int) -> str:
     return f"{get_column_letter(col)}{row}"
 
 
+# A long range that is wrong from top to bottom would bury the rest of the
+# message, so a list of cells stops here and counts the rest.
+MAX_LISTED_CELLS = 10
+
+
+def list_cells(coordinates: list) -> str:
+    """Name the cells at the (row, column) *coordinates*, shortening long lists."""
+
+    listed = ", ".join(_coord(row, col) for row, col in coordinates[:MAX_LISTED_CELLS])
+    remainder = len(coordinates) - MAX_LISTED_CELLS
+    return f"{listed}, and {remainder} more" if remainder > 0 else listed
+
+
+def iter_series_coordinates(series: dict):
+    """Yield the (row, column) of each cell in a row or column series."""
+
+    min_col, min_row, max_col, max_row = range_boundaries(
+        f"{series['start_cell']}:{series['end_cell']}"
+    )
+    for row in range(min_row, max_row + 1):
+        for col in range(min_col, max_col + 1):
+            yield row, col
+
+
+def mismatched_cells(
+    sheet,
+    window: dict,
+    target: list,
+    relative_tolerance: float,
+    absolute_tolerance: float,
+    canonicalize_units: bool = False,
+) -> list:
+    """Return the (row, column) of each cell in *window* that misses *target*."""
+
+    return [
+        (row, col)
+        for (row, col), wanted in zip(
+            iter_series_coordinates(window), target, strict=True
+        )
+        if not _values_match(
+            sheet.cell(row, col).value,
+            wanted,
+            relative_tolerance,
+            absolute_tolerance,
+            canonicalize_units,
+        )
+    ]
+
+
+def describe_mismatches(coordinates: list, total: int) -> str:
+    """Say how many of *total* cells are wrong, and which, but not why.
+
+    The expected values stay out of the message: the grader would otherwise
+    hand the student the answers.
+    """
+
+    noun = "cell" if total == 1 else "cells"
+    verb = "doesn't" if len(coordinates) == 1 else "don't"
+    return (
+        f"{len(coordinates)} of {total} {noun} {verb} match:"
+        f" {list_cells(coordinates)}."
+    )
+
+
 def normalize_search_orientation(search_orientation: str) -> tuple[str, ...]:
     orientation = search_orientation.strip().lower()
     if orientation in {"either", "both"}:

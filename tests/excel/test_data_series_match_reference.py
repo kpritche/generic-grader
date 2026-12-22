@@ -2,6 +2,7 @@ import unittest
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
 from openpyxl.worksheet.formula import ArrayFormula
 
 from generic_grader.excel._workbook import formulas_lack_cached_values
@@ -497,8 +498,13 @@ def write_workbook_with_cached_formulas(path, cells=None, cached=None):
 
     sheet_xml = entries["xl/worksheets/sheet1.xml"].decode()
     for cell, (_formula, value) in (cached or {}).items():
-        pattern = rf'(<c r="{cell}"[^>]*>)(<f>[^<]*</f>)'
-        sheet_xml, count = re.subn(pattern, rf"\g<1>\g<2><v>{value}</v>", sheet_xml)
+        # Excel marks a formula whose result is text as a string cell, which
+        # is all that tells an empty result from a missing one.
+        kind = ' t="str"' if isinstance(value, str) else ""
+        pattern = rf'(<c r="{cell}"[^>]*)>(<f>[^<]*</f>)(?:<v ?/>|<v></v>)?'
+        sheet_xml, count = re.subn(
+            pattern, rf"\g<1>{kind}>\g<2><v>{value}</v>", sheet_xml
+        )
         assert count == 1, f"could not inject cached value for {cell}"
     entries["xl/worksheets/sheet1.xml"] = sheet_xml.encode()
 
@@ -883,8 +889,8 @@ def test_uncached_formula_results_named_in_search_mode(fix_syspath):
     assert test_method.__score__ == 0
 
 
-def test_uncached_message_carries_the_assignment_hint(fix_syspath):
-    """The per-assignment hint rides along, as it does on every message."""
+def test_uncached_message_stands_alone(fix_syspath):
+    """The assignment hint is about the values, which are not the problem."""
 
     write_workbook(
         fix_syspath / "reference.xlsx",
@@ -895,22 +901,99 @@ def test_uncached_message_carries_the_assignment_hint(fix_syspath):
         cells={"A2": "=5+5", "A3": "=10+10", "A4": "=15+15", "A5": "=20+20"},
     )
 
-    built_class = build(
-        Options(
-            weight=1,
-            required_files=("submission.xlsx",),
-            entries=("A2", "A5"),
-            hint="See step 4 of the task.",
-            kwargs={"reference_file": "reference.xlsx"},
-        )
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
     )
-    built_instance = built_class(methodName="test_data_series_match_reference_0")
-    test_method = built_instance.test_data_series_match_reference_0
 
-    with pytest.raises(AssertionError) as exc_info:
-        test_method()
+    assert "does not carry the results those formulas produce" in message
+    assert message.endswith("upload the copy Excel saved.")
+    assert "See step 4 of the task." not in message
+    assert "match" not in message
 
-    assert "See step 4 of the task." in " ".join(str(exc_info.value).split())
+
+def test_some_uncached_cells_are_named(fix_syspath):
+    """A sheet that saved some results names the cells that lack one."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A4": "=15+15", "A5": "=20+20"},
+        cached={"A2": ("=5+5", 10), "A3": ("=10+10", 20)},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
+    )
+
+    assert "2 cells whose formulas have no saved result" in message
+    assert "A4, A5." in message
+    assert message.endswith("upload the copy Excel saved.")
+    assert "See step 4 of the task." not in message
+
+
+def test_uncached_cell_does_not_hide_a_wrong_one(fix_syspath):
+    """A wrong value beside an uncached formula is still reported."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A5": "=20+20"},
+        cached={"A2": ("=5+5", 10), "A3": ("=10+1", 11), "A4": ("=15+15", 30)},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
+    )
+
+    assert "1 cell whose formula has no saved result" in message
+    assert "A5." in message
+    assert "Apart from that, 1 of 4 cells doesn't match: A3." in message
+    assert "See step 4 of the task." in message
+
+
+def test_saved_empty_string_is_not_called_uncached(fix_syspath):
+    """A formula that works out to "" has a result, and it is the wrong one."""
+
+    write_workbook(fix_syspath / "reference.xlsx", cells={"A2": 10, "A3": 20})
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cached={"A2": ('=IF(1>2,1,"")', ""), "A3": ('=IF(1>2,1,"")', "")},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A3"), hint="See step 4 of the task.")
+    )
+
+    assert "saved" not in message
+    assert "2 of 2 cells don't match: A2, A3." in message
+    assert "See step 4 of the task." in message
+    assert not formulas_lack_cached_values("submission.xlsx", "Sheet1")
+
+
+def test_uncached_array_formula_covers_every_cell_it_fills(fix_syspath):
+    """Only the first cell of an array formula holds it in the file."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A2": ArrayFormula(ref="A2:A5", text="=C2:C5*10")},
+        cached={"B1": ("=5+5", 10)},
+    )
+
+    message = failure_message(series_test_method(entries=("A2", "A5")))
+
+    assert "4 cells whose formulas have no saved result" in message
+    assert "A2, A3, A4, A5." in message
+    assert "Apart from that" not in message
 
 
 def test_wrong_values_are_not_blamed_on_caching(fix_syspath):
@@ -1223,3 +1306,272 @@ def test_blank_does_not_pass_a_graded_word(fix_syspath):
         test_method()
 
     assert test_method.__score__ == 0
+
+
+# ---------------------------------------------------------------------------
+# Naming the cells that do not match, without giving the expected values away.
+# ---------------------------------------------------------------------------
+
+
+def series_test_method(**options):
+    """Return the built test method for a check against reference.xlsx."""
+
+    settings = {
+        "weight": 1,
+        "required_files": ("submission.xlsx",),
+        "kwargs": {"reference_file": "reference.xlsx"},
+    } | options
+    built_class = build(Options(**settings))
+    built_instance = built_class(methodName="test_data_series_match_reference_0")
+    return built_instance.test_data_series_match_reference_0
+
+
+def failure_message(test_method):
+    """Run a check that must fail and return its message on one line."""
+
+    with pytest.raises(AssertionError) as exc_info:
+        test_method()
+    assert test_method.__score__ == 0
+    return " ".join(str(exc_info.value).split())
+
+
+def column(letter, first_row, values):
+    """Return a cell -> value mapping for a run of values down a column."""
+
+    return {f"{letter}{first_row + i}": value for i, value in enumerate(values)}
+
+
+# Values with no pattern, so none can be mistaken for its neighbor.
+READINGS = (417, 938, 256, 871, 604, 129, 785, 342, 593, 160, 726)
+
+
+def test_failing_cells_are_counted_and_named(fix_syspath):
+    submitted = list(READINGS)
+    submitted[3:6] = [1, 2, 3]
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("B", 11, submitted))
+
+    message = failure_message(series_test_method(entries=("B11", "B21")))
+
+    assert "3 of 11 cells don't match: B14, B15, B16." in message
+    # The expected values are the answers.
+    for value in READINGS[3:6]:
+        assert str(value) not in message
+
+
+def test_one_failing_cell_reads_as_one(fix_syspath):
+    write_workbook(fix_syspath / "reference.xlsx", cells={"B2": 5, "C2": 6})
+    write_workbook(fix_syspath / "submission.xlsx", cells={"B2": 5, "C2": 7})
+
+    message = failure_message(series_test_method(entries=("B2", "C2")))
+
+    assert "1 of 2 cells doesn't match: C2." in message
+
+
+def test_long_list_of_failing_cells_is_shortened(fix_syspath):
+    write_workbook(
+        fix_syspath / "reference.xlsx", cells=column("A", 1, range(100, 140))
+    )
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("A", 1, [0] * 40))
+
+    message = failure_message(series_test_method(entries=("A1", "A40")))
+
+    assert "40 of 40 cells don't match: A1, A2," in message
+    assert "A10, and 30 more." in message
+    assert "A11" not in message
+
+
+def test_failing_cells_are_named_where_the_series_moved_to(fix_syspath):
+    """A moved series with one bad value names that value's own cell."""
+
+    submitted = list(READINGS)
+    submitted[4] = 1
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("B", 13, submitted))
+
+    message = failure_message(series_test_method(entries=("B11", "B21")))
+
+    assert "There, 1 of 11 cells doesn't match: B17." in message
+
+
+@pytest.mark.parametrize("ratio", [1.0, 0.95])
+def test_failing_cells_are_named_in_search_mode(fix_syspath, ratio):
+    submitted = list(READINGS)
+    submitted[2] = 1
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("D", 4, submitted))
+
+    message = failure_message(
+        series_test_method(
+            entries=("B11", "B21"), range_matches_reference=False, ratio=ratio
+        )
+    )
+
+    assert "1 of 11 cells doesn't match: D6." in message
+
+
+# ---------------------------------------------------------------------------
+# Inserted rows and columns.  One or two values are never searched for, so
+# they are read at a shifted address only when the longer ranges around them
+# show the shift.
+# ---------------------------------------------------------------------------
+
+SUMMARY_SHEET = {
+    "A1": "Tank level log",
+    "A3": "Reading",
+    "B3": "Level",
+    **column("A", 4, range(1, 12)),
+    **column("B", 4, READINGS),
+    "D3": "Summary",
+    "D5": "Highest",
+    "E5": 938,
+    "D6": "Ends",
+    "E6": 417,
+    "F6": 726,
+}
+ONE_CELL = ("E5", "E5")
+TWO_CELLS = ("E6", "F6")
+
+
+def insert(cells, rows=0, columns=0, before_row=1, before_column=1):
+    """Return *cells* as they sit after blank rows or columns are inserted."""
+
+    moved = {}
+    for cell, value in cells.items():
+        row, col = coordinate_to_tuple(cell)
+        row += rows if row >= before_row else 0
+        col += columns if col >= before_column else 0
+        moved[f"{get_column_letter(col)}{row}"] = value
+    return moved
+
+
+def summary_check(submitted, entries, **options):
+    """Return a check of *entries* with *submitted* graded against the summary."""
+
+    write_workbook("reference.xlsx", cells=SUMMARY_SHEET)
+    write_workbook("submission.xlsx", cells=submitted)
+    return series_test_method(entries=entries, **options)
+
+
+@pytest.mark.parametrize("entries", [ONE_CELL, TWO_CELLS])
+@pytest.mark.parametrize(
+    "insertion",
+    [
+        pytest.param({"rows": 1}, id="row at the top"),
+        pytest.param({"rows": 1, "before_row": 3}, id="row above the data"),
+        pytest.param({"rows": 2}, id="two rows"),
+        pytest.param({"columns": 1}, id="column before the data"),
+    ],
+)
+def test_inserted_line_does_not_fail_a_short_check(fix_syspath, entries, insertion):
+    test_method = summary_check(insert(SUMMARY_SHEET, **insertion), entries)
+    test_method()
+    assert test_method.__score__ == test_method.__weight__
+
+
+def test_inserted_row_with_formulas_required(fix_syspath):
+    """The shifted cell has to hold a formula, as the original one did."""
+
+    moved = insert(SUMMARY_SHEET, rows=1)
+    test_method = summary_check(moved, ONE_CELL, series_require_formulas=True)
+    message = failure_message(test_method)
+    assert "Cell `E6` on sheet `Sheet1` must contain a formula." in message
+    assert "1 inserted row" in message
+
+    del moved["E6"]
+    write_workbook_with_cached_formulas(
+        "submission.xlsx", cells=moved, cached={"E6": ("=MAX(B5:B15)", 938)}
+    )
+    test_method()
+    assert test_method.__score__ == test_method.__weight__
+
+
+@pytest.mark.parametrize(
+    "insertion, cell", [({"rows": 1}, "E6"), ({"columns": 1}, "F5")]
+)
+def test_wrong_value_at_the_shifted_address_fails(fix_syspath, insertion, cell):
+    submitted = insert(SUMMARY_SHEET, **insertion) | {cell: 1}
+    message = failure_message(summary_check(submitted, ONE_CELL))
+    assert f"1 of 1 cell doesn't match: {cell}." in message
+    assert "1 inserted" in message
+    assert "938" not in message
+
+
+@pytest.mark.parametrize("insertion", [{}, {"rows": 1}, {"columns": 1}])
+@pytest.mark.parametrize("offset", [(0, 1), (1, 0), (2, 0), (0, 3)])
+def test_value_in_a_scratch_cell_fails(fix_syspath, insertion, offset):
+    """The right number beside the answer cell earns nothing."""
+
+    submitted = {k: v for k, v in SUMMARY_SHEET.items() if k not in ("E6", "F6")}
+    del submitted["E5"]
+    row, col = 5 + offset[0], 5 + offset[1]
+    submitted[f"{get_column_letter(col)}{row}"] = 938
+    failure_message(summary_check(insert(submitted, **insertion), ONE_CELL))
+
+
+@pytest.mark.parametrize("insertion", [{}, {"rows": 1}, {"columns": 1}])
+def test_swapped_answer_columns_fail(fix_syspath, insertion):
+    submitted = SUMMARY_SHEET | {"E6": 726, "F6": 417}
+    failure_message(summary_check(insert(submitted, **insertion), TWO_CELLS))
+
+
+def test_swapped_data_columns_are_not_an_insertion(fix_syspath):
+    """Two columns trading places move one of them right, as an insertion does."""
+
+    swapped = {}
+    for cell, value in SUMMARY_SHEET.items():
+        letter, rest = cell[0], cell[1:]
+        if int(rest) >= 3:
+            letter = {"A": "B", "B": "A"}.get(letter, letter)
+        swapped[letter + rest] = value
+    swapped["F5"] = swapped.pop("E5")
+    failure_message(summary_check(swapped, ONE_CELL))
+
+
+def test_columns_that_disagree_are_not_an_insertion(fix_syspath):
+    """Cells pushed down in one column leave the rest of the sheet in place."""
+
+    submitted = {k: v for k, v in SUMMARY_SHEET.items() if k[0] != "B"}
+    submitted |= insert(
+        {k: v for k, v in SUMMARY_SHEET.items() if k[0] == "B"}, rows=1
+    )
+    submitted["E6"] = submitted.pop("E5")
+    failure_message(summary_check(submitted, ONE_CELL))
+
+
+@pytest.mark.parametrize("answer", [938, "Rising"])
+def test_row_inserted_below_the_target_does_not_move_it(fix_syspath, answer):
+    """A row inserted under the answer is no reason to look below the answer.
+
+    The answer itself is not evidence of where the answer belongs.
+    """
+
+    reference = {"B1": answer, **column("A", 5, READINGS)}
+    submitted = insert(reference, rows=1, before_row=4)
+    submitted["B2"] = submitted.pop("B1")
+    write_workbook("reference.xlsx", cells=reference)
+    write_workbook("submission.xlsx", cells=submitted)
+    failure_message(series_test_method(entries=("B1", "B1")))
+
+
+def test_inserted_row_respects_disabled_relocation(fix_syspath):
+    submitted = insert(SUMMARY_SHEET, rows=1)
+    test_method = summary_check(submitted, ONE_CELL, series_allow_relocation=False)
+    message = failure_message(test_method)
+    assert "1 of 1 cell doesn't match: E5." in message
+    assert "If you inserted a row or column" in message
+
+
+def test_unknown_shift_suggests_checking_for_an_insertion(fix_syspath):
+    """With no longer range to go by, the message says what to look for."""
+
+    write_workbook("reference.xlsx", cells={"A2": "Highest", "B2": 938})
+    write_workbook("submission.xlsx", cells={"A3": "Highest", "B3": 938})
+    message = failure_message(series_test_method(entries=("B2", "B2")))
+    assert "If you inserted a row or column" in message
+
+
+def test_wrong_value_on_an_unmoved_sheet_does_not_mention_insertions(fix_syspath):
+    message = failure_message(summary_check(SUMMARY_SHEET | {"E5": 1}, ONE_CELL))
+    assert "1 of 1 cell doesn't match: E5." in message
+    assert "inserted" not in message

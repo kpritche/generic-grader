@@ -92,7 +92,12 @@ def build(the_options):
                         )
 
             if errors:
-                self.fail("\n\nHint:\n" + self.wrapper.fill("  ".join(errors)))
+                self.fail(
+                    "\n\nHint:\n"
+                    + self.wrapper.fill(
+                        "  ".join(errors) + (o.hint and f"  {o.hint}" or "")
+                    )
+                )
             print("Found all required files.")
             self.set_score(self, o.weight)  # Full credit.
 
