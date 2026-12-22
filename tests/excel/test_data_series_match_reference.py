@@ -497,8 +497,13 @@ def write_workbook_with_cached_formulas(path, cells=None, cached=None):
 
     sheet_xml = entries["xl/worksheets/sheet1.xml"].decode()
     for cell, (_formula, value) in (cached or {}).items():
-        pattern = rf'(<c r="{cell}"[^>]*>)(<f>[^<]*</f>)'
-        sheet_xml, count = re.subn(pattern, rf"\g<1>\g<2><v>{value}</v>", sheet_xml)
+        # Excel marks a formula whose result is text as a string cell, which
+        # is all that tells an empty result from a missing one.
+        kind = ' t="str"' if isinstance(value, str) else ""
+        pattern = rf'(<c r="{cell}"[^>]*)>(<f>[^<]*</f>)(?:<v ?/>|<v></v>)?'
+        sheet_xml, count = re.subn(
+            pattern, rf"\g<1>{kind}>\g<2><v>{value}</v>", sheet_xml
+        )
         assert count == 1, f"could not inject cached value for {cell}"
     entries["xl/worksheets/sheet1.xml"] = sheet_xml.encode()
 
@@ -883,8 +888,8 @@ def test_uncached_formula_results_named_in_search_mode(fix_syspath):
     assert test_method.__score__ == 0
 
 
-def test_uncached_message_carries_the_assignment_hint(fix_syspath):
-    """The per-assignment hint rides along, as it does on every message."""
+def test_uncached_message_stands_alone(fix_syspath):
+    """The assignment hint is about the values, which are not the problem."""
 
     write_workbook(
         fix_syspath / "reference.xlsx",
@@ -895,22 +900,99 @@ def test_uncached_message_carries_the_assignment_hint(fix_syspath):
         cells={"A2": "=5+5", "A3": "=10+10", "A4": "=15+15", "A5": "=20+20"},
     )
 
-    built_class = build(
-        Options(
-            weight=1,
-            required_files=("submission.xlsx",),
-            entries=("A2", "A5"),
-            hint="See step 4 of the task.",
-            kwargs={"reference_file": "reference.xlsx"},
-        )
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
     )
-    built_instance = built_class(methodName="test_data_series_match_reference_0")
-    test_method = built_instance.test_data_series_match_reference_0
 
-    with pytest.raises(AssertionError) as exc_info:
-        test_method()
+    assert "does not carry the results those formulas produce" in message
+    assert message.endswith("upload the copy Excel saved.")
+    assert "See step 4 of the task." not in message
+    assert "match" not in message
 
-    assert "See step 4 of the task." in " ".join(str(exc_info.value).split())
+
+def test_some_uncached_cells_are_named(fix_syspath):
+    """A sheet that saved some results names the cells that lack one."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A4": "=15+15", "A5": "=20+20"},
+        cached={"A2": ("=5+5", 10), "A3": ("=10+10", 20)},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
+    )
+
+    assert "2 cells whose formulas have no saved result" in message
+    assert "A4, A5." in message
+    assert message.endswith("upload the copy Excel saved.")
+    assert "See step 4 of the task." not in message
+
+
+def test_uncached_cell_does_not_hide_a_wrong_one(fix_syspath):
+    """A wrong value beside an uncached formula is still reported."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A5": "=20+20"},
+        cached={"A2": ("=5+5", 10), "A3": ("=10+1", 11), "A4": ("=15+15", 30)},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A5"), hint="See step 4 of the task.")
+    )
+
+    assert "1 cell whose formula has no saved result" in message
+    assert "A5." in message
+    assert "Apart from that, 1 of 4 cells doesn't match: A3." in message
+    assert "See step 4 of the task." in message
+
+
+def test_saved_empty_string_is_not_called_uncached(fix_syspath):
+    """A formula that works out to "" has a result, and it is the wrong one."""
+
+    write_workbook(fix_syspath / "reference.xlsx", cells={"A2": 10, "A3": 20})
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cached={"A2": ('=IF(1>2,1,"")', ""), "A3": ('=IF(1>2,1,"")', "")},
+    )
+
+    message = failure_message(
+        series_test_method(entries=("A2", "A3"), hint="See step 4 of the task.")
+    )
+
+    assert "saved" not in message
+    assert "2 of 2 cells don't match: A2, A3." in message
+    assert "See step 4 of the task." in message
+    assert not formulas_lack_cached_values("submission.xlsx", "Sheet1")
+
+
+def test_uncached_array_formula_covers_every_cell_it_fills(fix_syspath):
+    """Only the first cell of an array formula holds it in the file."""
+
+    write_workbook(
+        fix_syspath / "reference.xlsx",
+        cells={"A2": 10, "A3": 20, "A4": 30, "A5": 40},
+    )
+    write_workbook_with_cached_formulas(
+        fix_syspath / "submission.xlsx",
+        cells={"A2": ArrayFormula(ref="A2:A5", text="=C2:C5*10")},
+        cached={"B1": ("=5+5", 10)},
+    )
+
+    message = failure_message(series_test_method(entries=("A2", "A5")))
+
+    assert "4 cells whose formulas have no saved result" in message
+    assert "A2, A3, A4, A5." in message
+    assert "Apart from that" not in message
 
 
 def test_wrong_values_are_not_blamed_on_caching(fix_syspath):

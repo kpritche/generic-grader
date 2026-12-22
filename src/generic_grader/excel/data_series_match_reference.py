@@ -12,11 +12,13 @@ from generic_grader.excel._series import (
     find_exact_series_window,
     find_series_windows,
     iter_series_coordinates,
+    list_cells,
     mismatched_cells,
 )
 from generic_grader.excel._workbook import (
+    SAVE_IN_EXCEL,
     UNCACHED_VALUES_HINT,
-    formulas_lack_cached_values,
+    formula_results,
     is_formula_value,
     load_sheet,
     resolve_reference_file,
@@ -93,9 +95,9 @@ def build(the_options):
             canonicalize_units = o.series_canonicalize_units
             range_matches_reference = o.range_matches_reference
 
-            def name_mismatches(window, lead=""):
-                """Say which cells of *window* do not hold the series."""
-                cells = mismatched_cells(
+            def wrong_cells(window):
+                """Return the cells of *window* that do not hold the series."""
+                return mismatched_cells(
                     sub_sheet,
                     window,
                     series["values"],
@@ -103,7 +105,49 @@ def build(the_options):
                     o.absolute_tolerance,
                     canonicalize_units,
                 )
-                return f"  {lead}" + describe_mismatches(cells, len(series["values"]))
+
+            def name_mismatches(window, lead=""):
+                """Say which cells of *window* do not hold the series."""
+                return f"  {lead}" + describe_mismatches(
+                    wrong_cells(window), len(series["values"])
+                )
+
+            def fail_if_uncached(window):
+                """Fail with the real cause when formula results are not saved.
+
+                A formula without a saved result reads as empty.  Say so,
+                rather than blaming a value the student cannot see is
+                missing.  The assignment hint is about getting the values
+                right, so it stays out unless some other cell is wrong too.
+                """
+                results = formula_results(sub_file, sub_sheet.title)
+                wrong = wrong_cells(window) if window else []
+                unsaved = [cell for cell in wrong if results.get(cell) is False]
+                none_saved = bool(results) and not any(results.values())
+
+                if none_saved and (unsaved or not range_matches_reference):
+                    message = UNCACHED_VALUES_HINT
+                elif unsaved:
+                    message = (
+                        "This check reads "
+                        + (
+                            "1 cell whose formula has"
+                            if len(unsaved) == 1
+                            else f"{len(unsaved)} cells whose formulas have"
+                        )
+                        + " no saved result, so it sees nothing there:"
+                        f" {list_cells(unsaved)}." + SAVE_IN_EXCEL
+                    )
+                    others = [cell for cell in wrong if cell not in unsaved]
+                    if others:
+                        message += "  Apart from that, " + describe_mismatches(
+                            others, len(series["values"])
+                        )
+                        message += o.hint and f"  {o.hint}" or ""
+                else:
+                    return
+
+                self.fail("\n\nHint:\n" + self.wrapper.fill(message))
 
             if require_formulas and all(value is None for value in series["values"]):
                 ref_sheet_formulas = load_sheet(reference_file, sheet, data_only=False)
@@ -196,19 +240,8 @@ def build(the_options):
                             break
 
                 if not aligned_ok and relocated_window is None:
-                    # A workbook saved without its cached formula results
-                    # reads as empty everywhere.  Say so, rather than
-                    # blaming values the student cannot see are missing.
-                    if ratio < o.ratio and formulas_lack_cached_values(
-                        sub_file, sheet, list(iter_series_coordinates(series))
-                    ):
-                        self.fail(
-                            "\n\nHint:\n"
-                            + self.wrapper.fill(
-                                UNCACHED_VALUES_HINT
-                                + (o.hint and f"  {o.hint}" or "")
-                            )
-                        )
+                    if ratio < o.ratio:
+                        fail_if_uncached(series)
 
                     diagnostic = ""
                     if allow_relocation and ratio < o.ratio:
@@ -294,7 +327,8 @@ def build(the_options):
                     )
 
                     # Same diagnosis as the aligned branch, but the series
-                    # could be anywhere, so the whole sheet is scanned.
+                    # could be anywhere, so a sheet with no saved results
+                    # at all is enough to explain the failure.
                     # Missing an exact match is not itself a failure -- a
                     # check with a ratio below 1.0 still awards credit for
                     # a close enough window -- so this only speaks up when
@@ -304,14 +338,8 @@ def build(the_options):
                         or o.ratio >= 1.0
                         or best_match["ratio"] < o.ratio
                     )
-                    if about_to_fail and formulas_lack_cached_values(sub_file, sheet):
-                        self.fail(
-                            "\n\nHint:\n"
-                            + self.wrapper.fill(
-                                UNCACHED_VALUES_HINT
-                                + (o.hint and f"  {o.hint}" or "")
-                            )
-                        )
+                    if about_to_fail:
+                        fail_if_uncached(best_match)
 
                     if best_match is None:
                         self.fail(
