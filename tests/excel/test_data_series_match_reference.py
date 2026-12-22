@@ -1223,3 +1223,105 @@ def test_blank_does_not_pass_a_graded_word(fix_syspath):
         test_method()
 
     assert test_method.__score__ == 0
+
+
+# ---------------------------------------------------------------------------
+# Naming the cells that do not match, without giving the expected values away.
+# ---------------------------------------------------------------------------
+
+
+def series_test_method(**options):
+    """Return the built test method for a check against reference.xlsx."""
+
+    settings = {
+        "weight": 1,
+        "required_files": ("submission.xlsx",),
+        "kwargs": {"reference_file": "reference.xlsx"},
+    } | options
+    built_class = build(Options(**settings))
+    built_instance = built_class(methodName="test_data_series_match_reference_0")
+    return built_instance.test_data_series_match_reference_0
+
+
+def failure_message(test_method):
+    """Run a check that must fail and return its message on one line."""
+
+    with pytest.raises(AssertionError) as exc_info:
+        test_method()
+    assert test_method.__score__ == 0
+    return " ".join(str(exc_info.value).split())
+
+
+def column(letter, first_row, values):
+    """Return a cell -> value mapping for a run of values down a column."""
+
+    return {f"{letter}{first_row + i}": value for i, value in enumerate(values)}
+
+
+# Values with no pattern, so none can be mistaken for its neighbor.
+READINGS = (417, 938, 256, 871, 604, 129, 785, 342, 593, 160, 726)
+
+
+def test_failing_cells_are_counted_and_named(fix_syspath):
+    submitted = list(READINGS)
+    submitted[3:6] = [1, 2, 3]
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("B", 11, submitted))
+
+    message = failure_message(series_test_method(entries=("B11", "B21")))
+
+    assert "3 of 11 cells don't match: B14, B15, B16." in message
+    # The expected values are the answers.
+    for value in READINGS[3:6]:
+        assert str(value) not in message
+
+
+def test_one_failing_cell_reads_as_one(fix_syspath):
+    write_workbook(fix_syspath / "reference.xlsx", cells={"B2": 5, "C2": 6})
+    write_workbook(fix_syspath / "submission.xlsx", cells={"B2": 5, "C2": 7})
+
+    message = failure_message(series_test_method(entries=("B2", "C2")))
+
+    assert "1 of 2 cells doesn't match: C2." in message
+
+
+def test_long_list_of_failing_cells_is_shortened(fix_syspath):
+    write_workbook(
+        fix_syspath / "reference.xlsx", cells=column("A", 1, range(100, 140))
+    )
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("A", 1, [0] * 40))
+
+    message = failure_message(series_test_method(entries=("A1", "A40")))
+
+    assert "40 of 40 cells don't match: A1, A2," in message
+    assert "A10, and 30 more." in message
+    assert "A11" not in message
+
+
+def test_failing_cells_are_named_where_the_series_moved_to(fix_syspath):
+    """A moved series with one bad value names that value's own cell."""
+
+    submitted = list(READINGS)
+    submitted[4] = 1
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("B", 13, submitted))
+
+    message = failure_message(series_test_method(entries=("B11", "B21")))
+
+    assert "There, 1 of 11 cells doesn't match: B17." in message
+
+
+@pytest.mark.parametrize("ratio", [1.0, 0.95])
+def test_failing_cells_are_named_in_search_mode(fix_syspath, ratio):
+    submitted = list(READINGS)
+    submitted[2] = 1
+    write_workbook(fix_syspath / "reference.xlsx", cells=column("B", 11, READINGS))
+    write_workbook(fix_syspath / "submission.xlsx", cells=column("D", 4, submitted))
+
+    message = failure_message(
+        series_test_method(
+            entries=("B11", "B21"), range_matches_reference=False, ratio=ratio
+        )
+    )
+
+    assert "1 of 11 cells doesn't match: D6." in message

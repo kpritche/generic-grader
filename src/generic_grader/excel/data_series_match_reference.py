@@ -2,15 +2,17 @@
 
 import unittest
 
-from openpyxl.utils.cell import range_boundaries
 from parameterized import parameterized
 
 from generic_grader.excel._series import (
     _series_ratio,
+    describe_mismatches,
     extract_series_from_range,
     find_best_series_window,
     find_exact_series_window,
     find_series_windows,
+    iter_series_coordinates,
+    mismatched_cells,
 )
 from generic_grader.excel._workbook import (
     UNCACHED_VALUES_HINT,
@@ -59,20 +61,6 @@ def doc_func(func, num, param):
 MIN_RELOCATION_LENGTH = 3
 
 
-def _iter_series_coordinates(match: dict):
-    min_col, min_row, max_col, max_row = range_boundaries(
-        f"{match['start_cell']}:{match['end_cell']}"
-    )
-
-    if match["orientation"] == "row":
-        for col in range(min_col, max_col + 1):
-            yield min_row, col
-        return
-
-    for row in range(min_row, max_row + 1):
-        yield row, min_col
-
-
 def build(the_options):
     """Create a class for data series matching checks."""
 
@@ -104,6 +92,18 @@ def build(the_options):
             require_formulas = o.series_require_formulas
             canonicalize_units = o.series_canonicalize_units
             range_matches_reference = o.range_matches_reference
+
+            def name_mismatches(window, lead=""):
+                """Say which cells of *window* do not hold the series."""
+                cells = mismatched_cells(
+                    sub_sheet,
+                    window,
+                    series["values"],
+                    o.relative_tolerance,
+                    o.absolute_tolerance,
+                    canonicalize_units,
+                )
+                return f"  {lead}" + describe_mismatches(cells, len(series["values"]))
 
             if require_formulas and all(value is None for value in series["values"]):
                 ref_sheet_formulas = load_sheet(reference_file, sheet, data_only=False)
@@ -144,7 +144,7 @@ def build(the_options):
                     sub_sheet_formulas = load_sheet(sub_file, sheet, data_only=False)
                     aligned_formula_gaps = [
                         (row, col)
-                        for row, col in _iter_series_coordinates(series)
+                        for row, col in iter_series_coordinates(series)
                         if not is_formula_value(
                             sub_sheet_formulas.cell(row, col).value
                         )
@@ -161,7 +161,7 @@ def build(the_options):
                 def window_has_all_formulas(window):
                     return all(
                         is_formula_value(sub_sheet_formulas.cell(row, col).value)
-                        for row, col in _iter_series_coordinates(window)
+                        for row, col in iter_series_coordinates(window)
                     )
 
                 # Aligned-first, relocation-fallback: when the expected window
@@ -200,7 +200,7 @@ def build(the_options):
                     # reads as empty everywhere.  Say so, rather than
                     # blaming values the student cannot see are missing.
                     if ratio < o.ratio and formulas_lack_cached_values(
-                        sub_file, sheet, list(_iter_series_coordinates(series))
+                        sub_file, sheet, list(iter_series_coordinates(series))
                     ):
                         self.fail(
                             "\n\nHint:\n"
@@ -239,6 +239,7 @@ def build(the_options):
                                     f" (ratio {best['ratio']:.2f})."
                                     " If your values moved, check for inserted"
                                     " or deleted rows or columns."
+                                    + name_mismatches(best, "There, ")
                                 )
 
                     self.assertGreaterEqual(
@@ -250,13 +251,14 @@ def build(the_options):
                                 f"Data series in `{start_cell}:{end_cell}` on sheet `{sheet}`"
                                 " did not meet the expected match ratio"
                                 f" ({ratio:.2f} < {o.ratio:.2f})."
+                                + (ratio < o.ratio and name_mismatches(series) or "")
                                 + diagnostic
                                 + (o.hint and f"  {o.hint}" or "")
                             )
                         ),
                     )
 
-                    for row, col in _iter_series_coordinates(series):
+                    for row, col in iter_series_coordinates(series):
                         with self.subTest(row=row, column=col):
                             cell = sub_sheet_formulas.cell(row, col)
                             is_formula = is_formula_value(cell.value)
@@ -335,6 +337,11 @@ def build(the_options):
                                     f" `{best_match['start_cell']}:{best_match['end_cell']}`"
                                     f" ({best_match['orientation']}) with"
                                     f" ratio {best_match['ratio']:.2f}."
+                                    + (
+                                        best_match["ratio"] < o.ratio
+                                        and name_mismatches(best_match)
+                                        or ""
+                                    )
                                     + (o.hint and f"  {o.hint}" or "")
                                 )
                             ),
@@ -350,6 +357,7 @@ def build(the_options):
                                 f" `{best_match['start_cell']}:{best_match['end_cell']}`"
                                 f" ({best_match['orientation']}) with"
                                 f" ratio {best_match['ratio']:.2f}."
+                                + name_mismatches(best_match)
                                 + (o.hint and f"  {o.hint}" or "")
                             )
                         )
@@ -359,7 +367,7 @@ def build(the_options):
 
                 if require_formulas:
                     sub_sheet_formulas = load_sheet(sub_file, sheet, data_only=False)
-                    for row, col in _iter_series_coordinates(matched_window):
+                    for row, col in iter_series_coordinates(matched_window):
                         with self.subTest(row=row, column=col):
                             cell = sub_sheet_formulas.cell(row, col)
                             is_formula = is_formula_value(cell.value)
